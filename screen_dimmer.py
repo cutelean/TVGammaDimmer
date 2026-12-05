@@ -2,9 +2,26 @@ import ctypes
 from ctypes import wintypes
 import tkinter as tk
 from tkinter import ttk
+import queue #new
+import threading #new
 
 # Windows API constants and structures
 GAMMA_RAMP_SIZE = 256
+MIN_BRIGHTNESS = 0.47 ###
+
+# --- Win32 hotkey constants --- New
+
+WM_HOTKEY   = 0x0312
+WM_QUIT     = 0x0012
+MOD_ALT     = 0x0001
+MOD_CONTROL = 0x0002
+MOD_SHIFT   = 0x0004
+MOD_WIN     = 0x0008
+MOD_NOREPEAT = 0x4000
+
+VK_UP    = 0x26
+VK_DOWN  = 0x28
+VK_R     = 0x52
 
 class GammaRamp(ctypes.Structure):
     _fields_ = [
@@ -16,6 +33,7 @@ class GammaRamp(ctypes.Structure):
 # Load Windows DLLs
 gdi32 = ctypes.windll.gdi32
 user32 = ctypes.windll.user32
+kernel32 = ctypes.windll.kernel32  # for hotkeys 
 
 # Get device context
 hdc = user32.GetDC(0)
@@ -69,8 +87,8 @@ class CustomSlider:
         parent,
         width=380,
         height=36,
-        min_value=0.1,
-        max_value=1.0,
+        min_value=0,
+        max_value=1,
         initial_value=1.0,
         on_change=None,
         bg="#2a2a3e",
@@ -206,6 +224,62 @@ class CustomSlider:
         )
         self._update_graphics()
 
+class HotkeyListener:
+    """Глобальные хоткеи через RegisterHotKey + собственный message loop.
+
+    Колбэки не вызываются в фоновом потоке — они попадают в queue,
+    а poll() вызывает их уже в Tk-потоке.
+    """
+
+    def __init__(self, bindings):
+        # bindings: [(id, modifiers, vk, callback), ...]
+        self._bindings = bindings
+        self._queue = queue.Queue()
+        self._thread = None
+        self._thread_id = None
+        self._ready = threading.Event()
+        self._failed = []
+
+    def start(self):
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+        self._ready.wait(timeout=2.0)
+        return self._failed
+
+    def stop(self):
+        if self._thread_id is not None:
+            user32.PostThreadMessageW(self._thread_id, WM_QUIT, 0, 0)
+
+    def poll(self):
+        try:
+            while True:
+                self._queue.get_nowait()()
+        except queue.Empty:
+            pass
+
+    def _run(self):
+        self._thread_id = kernel32.GetCurrentThreadId()
+        cb_map = {}
+
+        for hid, mods, vk, cb in self._bindings:
+            if user32.RegisterHotKey(None, hid, mods, vk):
+                cb_map[hid] = cb
+            else:
+                self._failed.append((hid, mods, vk))
+
+        self._ready.set()
+
+        try:
+            msg = wintypes.MSG()
+            while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+                if msg.message == WM_HOTKEY:
+                    cb = cb_map.get(int(msg.wParam))
+                    if cb is not None:
+                        self._queue.put(cb)
+        finally:
+            for hid in cb_map:
+                user32.UnregisterHotKey(None, hid)
+
 class ScreenDimmerApp:
     def __init__(self, root):
         self.root = root
@@ -276,9 +350,9 @@ class ScreenDimmerApp:
             slider_container,
             width=380,
             height=36,
-            min_value=0.1,
-            max_value=1.0,
-            initial_value=1.0,
+            min_value=0,
+            max_value=100,
+            initial_value=100,
             on_change=self.on_slider_change,
             bg=self.card_color,
             track_color="#3a3a4e",
@@ -332,29 +406,59 @@ class ScreenDimmerApp:
         
         # Initialize with normal brightness
         set_gamma(1.0)
+
+        # Глобальные хоткеи
+        self._setup_hotkeys()
+        self.root.after(50, self._poll_hotkeys)
     
     def update_slider_progress(self, brightness):
         return
     
     def on_slider_change(self, value):
-        """Handle slider change"""
-        brightness = float(value)
+        # value — 0..100 (позиция ползунка)
+        # brightness — 0.47..1.0 (реальная гамма)
+        brightness = MIN_BRIGHTNESS + (value / 100.0) * (1.0 - MIN_BRIGHTNESS)
         set_gamma(brightness)
-        percentage = int(brightness * 100)
-        self.brightness_percentage.config(text=f"{percentage}%")
-    
+        self.brightness_percentage.config(text=f"{int(round(value))}%")
+
+    def _setup_hotkeys(self):
+        mods = MOD_CONTROL | MOD_ALT
+        bindings = [
+            # Стрелки — без MOD_NOREPEAT: зажал → плавно ползёт
+            (1, mods, VK_UP,   lambda: self._nudge(+5)),
+            (2, mods, VK_DOWN, lambda: self._nudge(-5)),
+            # Reset — с MOD_NOREPEAT: одно нажатие = один сброс
+            (3, mods | MOD_NOREPEAT, VK_R,    self.reset_brightness),
+        ]
+        self.hotkeys = HotkeyListener(bindings)
+        failed = self.hotkeys.start()
+
+        if failed:
+            print("[Screen Dimmer] Не удалось занять хоткеи:", failed)
+            print("  Возможно, их перехватил другой процесс "
+                  "(Intel Graphics часто держит Ctrl+Alt+Стрелки).")
+            print("  Поменяйте VK в _setup_hotkeys или используйте кнопки.")
+
+    def _poll_hotkeys(self):
+        self.hotkeys.poll()
+        self.root.after(50, self._poll_hotkeys)
+
+    def _nudge(self, delta):
+        new_value = max(self.slider.min_value,
+                        min(self.slider.max_value, self.slider.get() + delta))
+        self.slider.set(new_value)
+
     def reset_brightness(self):
-        """Reset brightness to normal"""
-        self.slider.set(1.0)
-        restore_gamma()
-        self.brightness_percentage.config(text="100%")
+        self.slider.set(100)          # ползунок вправо; on_slider_change сам
+        restore_gamma()                # выставит гамму и цифру «100 %»
     
     def minimize_to_tray(self):
         """Minimize window to system tray"""
         self.root.iconify()
     
     def on_closing(self):
-        """Handle window close - restore gamma"""
+        """Handle window close - restore gamma and release hotkeys"""
+        self.hotkeys.stop()
         restore_gamma()
         self.root.destroy()
 
